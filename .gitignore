@@ -1,4 +1,4 @@
 venv/
 .env
 storage/
-results/
+results/__pycache__/
