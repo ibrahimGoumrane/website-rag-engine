@@ -10,6 +10,9 @@ import aiohttp
 import time
 from typing import List, Tuple
 import threading
+from url_safety import is_public_url
+
+MAX_REDIRECTS = 5
 class Scraper:
     def __init__(self, url=None):
         """
@@ -263,6 +266,11 @@ class Scraper:
         Returns:
             str: The HTML content of the page, or empty string if failed.
         """
+        # Refuse internal and non-public addresses (SSRF protection).
+        if not is_public_url(url):
+            print(f"[BLOCKED] Refusing to fetch non-public URL: {url}")
+            return ""
+
         # Strategy 1: Playwright with stealth (for JS-heavy sites)
         if use_js:
             content = await self._fetch_with_playwright_stealth_async(url)
@@ -307,6 +315,15 @@ class Scraper:
                     java_script_enabled=True
                 )
                 
+                # Block any request the page makes to a non-public address,
+                # including redirects and subresources (SSRF protection).
+                async def _guard_route(route):
+                    if is_public_url(route.request.url):
+                        await route.continue_()
+                    else:
+                        await route.abort()
+                await context.route("**/*", _guard_route)
+
                 # Add stealth scripts
                 await context.add_init_script(self.stealth_js)
                 
@@ -342,6 +359,28 @@ class Scraper:
                 print(f"Playwright error: {e}")
             return ""
 
+    async def _safe_get(self, session, url: str):
+        """
+        GET a URL, following redirects by hand so every hop is checked.
+        Returns (status, text). Status 0 means the request was refused.
+        """
+        current = url
+        for _ in range(MAX_REDIRECTS + 1):
+            if not is_public_url(current):
+                print(f"[BLOCKED] Refusing to fetch non-public URL: {current}")
+                return 0, ""
+            async with session.get(current, ssl=False, allow_redirects=False) as response:
+                if response.status in (301, 302, 303, 307, 308):
+                    location = response.headers.get("Location")
+                    if not location:
+                        return response.status, ""
+                    current = urljoin(current, location)
+                    continue
+                if response.status == 200:
+                    return 200, await response.text()
+                return response.status, ""
+        return 0, ""
+
     async def _fetch_with_advanced_requests_async(self, url: str) -> str:
         """Async version of advanced requests fetching."""
         try:
@@ -355,21 +394,12 @@ class Scraper:
             # Use aiohttp for async requests
             timeout = aiohttp.ClientTimeout(total=self.config.SCRAPER_ASYNC_TIMEOUT)
             async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-                async with session.get(url, ssl=False) as response:
-                    if response.status == 403:
-                        return ""
-                    elif response.status == 429:
-                        # Wait longer and retry once
-                        await asyncio.sleep(random.uniform(5, 10))
-                        async with session.get(url, ssl=False) as retry_response:
-                            if retry_response.status == 200:
-                                return await retry_response.text()
-                        return ""
-                    
-                    if response.status == 200:
-                        return await response.text()
-                    else:
-                        return ""
+                status, text = await self._safe_get(session, url)
+                if status == 429:
+                    # Wait longer and retry once
+                    await asyncio.sleep(random.uniform(5, 10))
+                    status, text = await self._safe_get(session, url)
+                return text if status == 200 else ""
                         
         except Exception:
             return ""
@@ -383,11 +413,8 @@ class Scraper:
             
             timeout = aiohttp.ClientTimeout(total=15)
             async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-                async with session.get(url, ssl=False) as response:
-                    if response.status == 200:
-                        return await response.text()
-                    else:
-                        return ""
+                status, text = await self._safe_get(session, url)
+                return text if status == 200 else ""
                         
         except Exception:
             return ""

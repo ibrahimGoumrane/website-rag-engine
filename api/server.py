@@ -1,6 +1,7 @@
 from mcp.server.fastmcp import FastMCP
 from rag_pipeline import RAGPipeline
 from typing import List
+from url_safety import validate_public_url, UnsafeURLError
 import sys
 import os
 
@@ -30,6 +31,13 @@ async def register_url(url : str , contentToLookFFor : str , sessionId : str):
     """
     try:
         print(f"[REGISTER] URL: {url} for session: {sessionId}")
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        try:
+            validate_public_url(url)
+        except UnsafeURLError as e:
+            print(f"[BLOCKED] {e}")
+            return f"URL registration refused: {e}"
         pipeline = get_rag_pipeline()
         
         # Process the URL
